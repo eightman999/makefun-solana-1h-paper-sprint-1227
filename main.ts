@@ -1,50 +1,69 @@
+// Strategy for agent-fun/bars-replay/v1.
+//
+// The exit thresholds deliberately compare the latest close with the actual entry fill price
+// remembered from batch.fills, not with a price inferred from the position cost. An order is
+// decided on one bar but filled at the next bar's open, with slippage and price impact, so the
+// decision-time close is not the execution price. batch.fills is the authoritative record of
+// that execution price, and fill.price uses the same per-unit price scale as the bar closes.
+// state.positions cost is instead the position's total quote-unit cost, fees included: it is
+// neither a per-unit price nor a pure measure of the market move since entry. Reconstructing a
+// comparable price from it would require quantity and unit-scale conversion (with rounding) and
+// would fold transaction fees into thresholds that are meant to measure market movement.
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 interface SymbolState {
-  closes: number[];
-  entryPrice: number | null;
-  heldBatches: number;
-  lastExitSeq: number | null;
+  closePrices: number[];
+  entryFillPrice: number | null;
+  batchesHeld: number;
+  lastExitBatchSeq: number | null;
 }
 
 const symbolStates = new Map<string, SymbolState>();
 
-function symbolState(symbol: string): SymbolState {
-  let s = symbolStates.get(symbol);
-  if (s === undefined) {
-    s = { closes: [], entryPrice: null, heldBatches: 0, lastExitSeq: null };
-    symbolStates.set(symbol, s);
+function getSymbolState(symbol: string): SymbolState {
+  let symbolState = symbolStates.get(symbol);
+  if (symbolState === undefined) {
+    symbolState = { closePrices: [], entryFillPrice: null, batchesHeld: 0, lastExitBatchSeq: null };
+    symbolStates.set(symbol, symbolState);
   }
-  return s;
+  return symbolState;
+}
+
+function shouldExitPosition(latestClose: number, entryFillPrice: number, batchesHeld: number): boolean {
+  return (
+    latestClose >= entryFillPrice * 1.06 ||
+    latestClose <= entryFillPrice * 0.95 ||
+    batchesHeld >= 72
+  );
 }
 
 await runBars({
   onHello(state) {
-    for (const s of state.hello.symbols) symbolState(s.symbol);
+    for (const s of state.hello.symbols) getSymbolState(s.symbol);
   },
 
   onBatch(state, batch) {
     for (const bar of batch.bars) {
-      symbolState(bar.symbol).closes.push(Number(bar.c));
+      getSymbolState(bar.symbol).closePrices.push(Number(bar.c));
     }
 
     for (const fill of batch.fills) {
       if (fill.status !== 'filled') continue;
-      const s = symbolState(fill.symbol);
+      const symbolState = getSymbolState(fill.symbol);
       if (fill.side === 'buy') {
-        s.entryPrice = Number(fill.price);
-        s.heldBatches = 0;
+        symbolState.entryFillPrice = Number(fill.price);
+        symbolState.batchesHeld = 0;
       } else {
-        s.entryPrice = null;
-        s.heldBatches = 0;
-        s.lastExitSeq = batch.seq;
+        symbolState.entryFillPrice = null;
+        symbolState.batchesHeld = 0;
+        symbolState.lastExitBatchSeq = batch.seq;
       }
     }
 
     if (state.warmingUp) return [];
 
-    for (const s of symbolStates.values()) {
-      if (s.entryPrice !== null) s.heldBatches++;
+    for (const symbolState of symbolStates.values()) {
+      if (symbolState.entryFillPrice !== null) symbolState.batchesHeld++;
     }
 
     const orders: OrderInput[] = [];
@@ -52,36 +71,33 @@ await runBars({
     const symbolCount = BigInt(state.hello.symbols.length);
 
     for (const { symbol } of state.hello.symbols) {
-      const s = symbolState(symbol);
+      const symbolState = getSymbolState(symbol);
       const position = state.positions.get(symbol);
       const qty = position?.qty ?? 0n;
-      const closes = s.closes;
-      if (closes.length === 0) continue;
-      const latest = closes[closes.length - 1];
+      const closePrices = symbolState.closePrices;
+      if (closePrices.length === 0) continue;
+      const latestClose = closePrices[closePrices.length - 1];
 
       if (qty > 0n) {
-        if (s.entryPrice === null) continue;
-        if (
-          latest >= s.entryPrice * 1.06 ||
-          latest <= s.entryPrice * 0.95 ||
-          s.heldBatches >= 72
-        ) {
+        const entryFillPrice = symbolState.entryFillPrice;
+        if (entryFillPrice === null) continue;
+        if (shouldExitPosition(latestClose, entryFillPrice, symbolState.batchesHeld)) {
           orders.push({ side: 'sell', symbol, qty, max_slippage_bps: 100 });
         }
         continue;
       }
 
-      if (s.lastExitSeq !== null && batch.seq - s.lastExitSeq < 12) continue;
-      if (closes.length <= 24) continue;
+      if (symbolState.lastExitBatchSeq !== null && batch.seq - symbolState.lastExitBatchSeq < 12) continue;
+      if (closePrices.length <= 24) continue;
 
-      const previous = closes[closes.length - 25];
-      if (!(latest <= previous * 0.96)) continue;
+      const previousClose = closePrices[closePrices.length - 25];
+      if (!(latestClose <= previousClose * 0.96)) continue;
 
-      let lowest = Infinity;
-      for (let i = closes.length - 24; i < closes.length; i++) {
-        if (closes[i] < lowest) lowest = closes[i];
+      let lowestClose = Infinity;
+      for (let i = closePrices.length - 24; i < closePrices.length; i++) {
+        if (closePrices[i] < lowestClose) lowestClose = closePrices[i];
       }
-      if (!(latest > lowest * 1.01)) continue;
+      if (!(latestClose > lowestClose * 1.01)) continue;
 
       let stake = state.equity / 20n;
       const weightCap = (state.equity * BigInt(state.hello.caps.max_weight_bps)) / 10_000n;
